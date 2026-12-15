@@ -258,6 +258,11 @@ export default function App() {
   const [krogerStatus, setKrogerStatus] = useState('idle'); // idle | checking | preview | sending | done | error
   const [krogerPreview, setKrogerPreview] = useState(null); // {rows, missing} price-checked, not yet added to cart
   const [krogerResult, setKrogerResult] = useState(null); // {rows, missing, error} after confirm, or error only
+  const [krogerPricing, setKrogerPricing] = useState(null); // {key, rows, missing} cached price-check for current list+store
+  const [krogerPricingBusy, setKrogerPricingBusy] = useState(false); // a price-check (auto or manual) is in flight
+  const krogerPricingRunRef = useRef(0); // latest price-check run id; stale runs don't set state
+  const krogerPricingAttemptedRef = useRef(null); // key auto-check last attempted (no retry loops)
+  const krogerCheckInFlightRef = useRef(null); // {key, promise} shared by auto + manual checks for the same key
   const [krogerZip, setKrogerZip] = useState('');
   const [krogerStores, setKrogerStores] = useState(null); // picker results
   const [krogerStoreLoading, setKrogerStoreLoading] = useState(false);
@@ -1899,7 +1904,9 @@ Each item MUST follow this JSON schema:
   const isKrogerExpired = (e) => e && (e.code === 'token_expired' || /token_expired/.test(String(e.message || '')));
   // Runs fn(accessToken); refreshes once on expiry and retries. Returns null
   // when the connection is dead (caller routes the user back through OAuth).
-  const krogerWithAuth = async (fn) => {
+  // opts.clearOnFail=false (auto price-check) leaves dead tokens in place so
+  // the manual Send tap still owns the reconnect flow exactly as before.
+  const krogerWithAuth = async (fn, opts) => {
     let cur = readKroger('tokens');
     if (!cur || !cur.access) return null;
     if (cur.expiresAt && Date.now() > cur.expiresAt) {
@@ -1910,7 +1917,10 @@ Each item MUST follow this JSON schema:
     catch (e) {
       if (!isKrogerExpired(e)) throw e;
       const next = await krogerRefreshTokens();
-      if (!next) { clearKrogerTokens(); return null; }
+      if (!next) {
+        if (!opts || opts.clearOnFail !== false) clearKrogerTokens();
+        return null;
+      }
       return await fn(next.access);
     }
   };
@@ -2048,28 +2058,29 @@ Each item MUST follow this JSON schema:
     setKrogerPreview(null);
     setKrogerStatus('idle');
   };
-  // Phase 1: price-check. Searches every buy-list item at the saved store
-  // (small parallel batches) and builds the preview. Nothing is added to
-  // the cart here. Whole phase runs under one auth wrapper: searches are
-  // read-only, so refresh-and-retry on an expired token is always safe.
-  const sendToKroger = async () => {
-    if (!krogerConfigured || !shoppingList) return;
-    const toBuy = shoppingList.filter((i) => !isOwned(i) && !isAssumed(i));
-    if (!toBuy.length) {
-      setKrogerResult({ rows: [], missing: [], error: 'Nothing to send — everything is already owned or assumed on hand.' });
-      return;
-    }
-    if (!readKroger('tokens')) { connectKroger(true); return; }
-    const store = readKroger('store');
-    if (!store || !store.locationId) {
-      krogerSendAfterStoreRef.current = true;
-      setKrogerShowPicker(true);
-      return;
-    }
-    setKrogerStatus('checking');
-    setKrogerResult(null);
-    setKrogerPreview(null);
-    const runCheck = async (access) => {
+  // Cache key for a price-check: store + sorted buy-list item keys.
+  // Owned/assumed toggles change the buy set, so they change the key;
+  // regenerating the same list at the same store reuses cached pricing.
+  const krogerPricingKeyOf = (list, store) => {
+    if (!list || !store || !store.locationId) return null;
+    const keys = list
+      .filter((i) => !isOwned(i) && !isAssumed(i))
+      .map((i) => itemKeyName(i))
+      .sort();
+    return keys.length ? `${store.locationId}|${keys.join('|')}` : null;
+  };
+  const krogerKeyNow = krogerConfigured && shoppingList
+    ? krogerPricingKeyOf(shoppingList, krogerStore)
+    : null;
+  // Cached pricing only counts when it was checked for exactly this
+  // list+store; anything else falls back to the AI estimate.
+  const krogerPriced = krogerPricing && krogerKeyNow && krogerPricing.key === krogerKeyNow
+    ? krogerPricing
+    : null;
+  // Price-check search: every buy-list item at the store, small parallel
+  // batches, merged into preview rows. Read-only; nothing is added to the
+  // cart here. Shared by the auto price-check and the manual Send tap.
+  const krogerSearchAll = async (toBuy, store, access) => {
       const found = new Array(toBuy.length).fill(null);
       for (let i = 0; i < toBuy.length; i += 6) {
         const batch = toBuy.slice(i, i + 6);
@@ -2117,20 +2128,101 @@ Each item MUST follow this JSON schema:
         rows.push(row);
       }
       return { rows, missing };
-    };
-    try {
-      const res = await krogerWithAuth(runCheck);
-      if (res === null) {
-        setKrogerStatus('error');
-        setKrogerResult({ rows: [], missing: [], error: 'Your Kroger connection expired. Tap "Send to Kroger cart" again to reconnect.' });
-        return;
+  };
+  // Runs one price-check and caches it under its list+store key. Auto and
+  // manual checks for the same key share a single in-flight run; a check
+  // for a different key supersedes, and the stale run's result is dropped.
+  // silent=true (auto/re-check): expired tokens abort quietly and are left
+  // in place — reconnect only happens from the manual Send tap.
+  const priceCheckKroger = ({ toBuy, store, key, silent }) => {
+    const inFlight = krogerCheckInFlightRef.current;
+    if (inFlight && inFlight.key === key) return inFlight.promise;
+    const runId = ++krogerPricingRunRef.current;
+    krogerPricingAttemptedRef.current = key;
+    setKrogerPricingBusy(true);
+    const promise = (async () => {
+      try {
+        const res = await krogerWithAuth(
+          (access) => krogerSearchAll(toBuy, store, access),
+          { clearOnFail: !silent },
+        );
+        if (runId !== krogerPricingRunRef.current) return { stale: true };
+        if (res === null) return { expired: true };
+        setKrogerPricing({ key, rows: res.rows, missing: res.missing });
+        return { ok: true, rows: res.rows, missing: res.missing };
+      } catch (e) {
+        if (runId !== krogerPricingRunRef.current) return { stale: true };
+        return { error: e };
+      } finally {
+        if (krogerCheckInFlightRef.current && krogerCheckInFlightRef.current.promise === promise) {
+          krogerCheckInFlightRef.current = null;
+        }
+        if (runId === krogerPricingRunRef.current) setKrogerPricingBusy(false);
       }
-      setKrogerPreview(res);
+    })();
+    krogerCheckInFlightRef.current = { key, promise };
+    return promise;
+  };
+  // Header/footer "re-check prices": fresh silent check for the current
+  // list+store. Failure keeps the previous cached pricing on screen.
+  const recheckKrogerPrices = () => {
+    if (!krogerConfigured || !shoppingList) return;
+    const store = readKroger('store');
+    if (!store || !store.locationId || !readKroger('tokens')) return;
+    const key = krogerPricingKeyOf(shoppingList, store);
+    if (!key) return;
+    const toBuy = shoppingList.filter((i) => !isOwned(i) && !isAssumed(i));
+    priceCheckKroger({ toBuy, store, key, silent: true });
+  };
+  // Phase 1 entry (Send button): cached pricing for this exact list+store
+  // goes straight to the preview; otherwise price-check first. Nothing is
+  // added to the cart here — confirm is phase 2. opts.force skips the
+  // cache (preview "re-check prices").
+  const sendToKroger = async (opts) => {
+    if (!krogerConfigured || !shoppingList) return;
+    const toBuy = shoppingList.filter((i) => !isOwned(i) && !isAssumed(i));
+    if (!toBuy.length) {
+      setKrogerResult({ rows: [], missing: [], error: 'Nothing to send — everything is already owned or assumed on hand.' });
+      return;
+    }
+    if (!readKroger('tokens')) { connectKroger(true); return; }
+    const store = readKroger('store');
+    if (!store || !store.locationId) {
+      krogerSendAfterStoreRef.current = true;
+      setKrogerShowPicker(true);
+      return;
+    }
+    const key = krogerPricingKeyOf(shoppingList, store);
+    // Preview rows are a copy: removals there never mutate the cache.
+    const copyRows = (rows) => rows.map((r) => ({ ...r, items: [...r.items], removed: false }));
+    if (!(opts && opts.force) && krogerPricing && key && krogerPricing.key === key) {
+      setKrogerResult(null);
+      setKrogerPreview({ rows: copyRows(krogerPricing.rows), missing: [...krogerPricing.missing] });
       setKrogerStatus('preview');
-    } catch (e) {
+      return;
+    }
+    setKrogerStatus('checking');
+    setKrogerResult(null);
+    setKrogerPreview(null);
+    const out = await priceCheckKroger({ toBuy, store, key, silent: false });
+    if (out.stale) {
+      // A newer check superseded this one and owns the UI state.
+      setKrogerStatus((s) => (s === 'checking' ? 'idle' : s));
+      return;
+    }
+    if (out.expired) {
+      clearKrogerTokens();
+      setKrogerStatus('error');
+      setKrogerResult({ rows: [], missing: [], error: 'Your Kroger connection expired. Tap "Send to Kroger cart" again to reconnect.' });
+      return;
+    }
+    if (out.error) {
       setKrogerStatus('error');
       setKrogerResult({ rows: [], missing: [], error: 'Could not check Kroger prices. Check your connection and try again.' });
+      return;
     }
+    setKrogerPreview({ rows: copyRows(out.rows), missing: [...out.missing] });
+    setKrogerStatus('preview');
   };
   // Phase 2: confirm. Bulk-adds exactly the preview's addable rows with
   // merged quantities. A 401 from the add means Kroger rejected it, so
@@ -2164,6 +2256,28 @@ Each item MUST follow this JSON schema:
       setKrogerResult({ rows: [], missing: [], error: 'Could not add to your Kroger cart. Check your connection and try again.' });
     }
   };
+
+  // Auto price-check: when the list is open (or the buy set/store changes)
+  // and Kroger is connected with a store picked, price the list in the
+  // background so the header shows the real Kroger total instead of the
+  // AI estimate. Silent on any failure — the estimate stays, and
+  // reconnect only ever happens from the manual Send tap. Cached pricing
+  // for the same list+store is reused; closing the list re-arms one retry
+  // after a failed check.
+  useEffect(() => {
+    if (!showShopping) { krogerPricingAttemptedRef.current = null; return; }
+    if (!shoppingList || !krogerConfigured) return;
+    if (krogerStatus === 'checking' || krogerStatus === 'sending' || krogerStatus === 'preview') return;
+    const store = readKroger('store');
+    if (!store || !store.locationId || !readKroger('tokens')) return;
+    const key = krogerPricingKeyOf(shoppingList, store);
+    if (!key) return;
+    if (krogerPricing && krogerPricing.key === key) return;
+    if (krogerPricingAttemptedRef.current === key) return;
+    const toBuy = shoppingList.filter((i) => !isOwned(i) && !isAssumed(i));
+    priceCheckKroger({ toBuy, store, key, silent: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showShopping, shoppingList, pantryOwned, needBuyByPlan, fridgeNotes, boughtLog, krogerStore, krogerStatus, krogerPricing]);
 
   const avgRating = (meal) => {
     const vals = Object.values(meal.ratings || {});
@@ -3664,7 +3778,16 @@ Requirements:
                 <h3 className="font-bold text-base text-slate-800">🛒 Shopping List · {shoppingRange}</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {days} days · {generatedMeals.length} meals · Meal cost est. ${calculateTotalCost().toFixed(2)}
-                  {(() => { const e = tripEstimateOf(shoppingList); return e ? ` · This trip: ~$${e.total.toFixed(2)}${e.priced < e.count ? ` (${e.priced} of ${e.count} items priced)` : ''}` : null; })()}
+                  {(() => {
+                    if (krogerPriced) {
+                      const t = krogerTotals(krogerPriced.rows);
+                      const extra = t.byWeight + t.unpriced;
+                      return ` · This trip at Kroger: ${t.totalLabel}${extra > 0 ? ` (plus ${extra} not in total)` : ''}`;
+                    }
+                    if (krogerPricingBusy) return ' · Pricing at Kroger…';
+                    const e = tripEstimateOf(shoppingList);
+                    return e ? ` · This trip: ~$${e.total.toFixed(2)}${e.priced < e.count ? ` (${e.priced} of ${e.count} items priced)` : ''}` : null;
+                  })()}
                 </p>
               </div>
               <button
@@ -3742,10 +3865,30 @@ Requirements:
                     </ul>
                   </React.Fragment>
                 )}
-                {pkgStatus === 'loading' && (
+                {pkgStatus === 'loading' && !krogerPriced && !krogerPricingBusy && (
                   <p className="text-xs text-slate-400 pt-1">Estimating this trip's package prices…</p>
                 )}
-                {tripEstimate && (
+                {krogerPriced ? (() => {
+                  const t = krogerTotals(krogerPriced.rows);
+                  const extra = t.byWeight + t.unpriced;
+                  return (
+                    <p className="text-xs font-bold text-slate-600 pt-1">
+                      🧾 This trip at Kroger: {t.totalLabel}{' '}
+                      {extra > 0 && (
+                        <span className="font-normal text-slate-400">
+                          (plus {extra} item{extra === 1 ? '' : 's'} not in total){' '}
+                        </span>
+                      )}
+                      <button
+                        onClick={recheckKrogerPrices}
+                        disabled={krogerPricingBusy || krogerStatus === 'preview' || krogerStatus === 'sending'}
+                        className="font-normal text-[#5F7D5E] underline disabled:opacity-60"
+                      >
+                        {krogerPricingBusy ? 're-checking…' : 're-check prices'}
+                      </button>
+                    </p>
+                  );
+                })() : tripEstimate && (
                   <p className="text-xs font-bold text-slate-600 pt-1">
                     🧾 This trip: ~${tripEstimate.total.toFixed(2)}{' '}
                     <span className="font-normal text-slate-400">
@@ -3834,7 +3977,14 @@ Requirements:
                               <span className="font-normal text-slate-400">
                                 {' '}(plus {t.byWeight + t.unpriced} item{t.byWeight + t.unpriced === 1 ? '' : 's'} not in total)
                               </span>
-                            )}
+                            )}{' '}
+                            <button
+                              onClick={() => sendToKroger({ force: true })}
+                              disabled={krogerStatus === 'sending'}
+                              className="font-normal text-[#5F7D5E] underline disabled:opacity-60"
+                            >
+                              re-check prices
+                            </button>
                           </p>
                           {t.byWeight > 0 && (
                             <p className="text-slate-500">
