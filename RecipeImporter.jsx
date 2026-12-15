@@ -1,10 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 
-// Recipe box: browse the Mealime public catalog, one-tap import via /api/import-recipe,
-// paste any mealime.com link, and keep imported recipes in the saved_recipes table.
+// Recipe box: paste a link from any recipe site to import it via
+// /api/import-recipe, write your own by hand, and keep everything in the
+// saved_recipes table.
 export default function RecipeImporter({ supabase, userId }) {
-  const [catalog, setCatalog] = useState([]);
-  const [query, setQuery] = useState('');
   const [pasteUrls, setPasteUrls] = useState('');
   const [preview, setPreview] = useState(null); // recipe fetched, not yet saved
   const [busy, setBusy] = useState(false);
@@ -13,13 +12,12 @@ export default function RecipeImporter({ supabase, userId }) {
   const [viewing, setViewing] = useState(null);
   const [savedIds, setSavedIds] = useState(new Set());
   const [batch, setBatch] = useState(null); // {done, total, results} for multi-link import
+  const [showManual, setShowManual] = useState(false);
+  const [manual, setManual] = useState({ name: '', servings: '', minutes: '', ingredients: '', steps: '' });
+  const [manualError, setManualError] = useState('');
   const myRecipesRef = useRef(null);
 
   useEffect(() => {
-    fetch('/mealime-catalog.json')
-      .then((r) => r.json())
-      .then(setCatalog)
-      .catch(() => {});
     loadSaved();
   }, []);
 
@@ -34,6 +32,12 @@ export default function RecipeImporter({ supabase, userId }) {
       setSaved(data);
       setSavedIds(new Set(data.map((r) => r.source_url).filter(Boolean)));
     }
+  };
+
+  const scrollToMine = () => {
+    setTimeout(() => {
+      myRecipesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 100);
   };
 
   const importFromUrl = async (url) => {
@@ -94,40 +98,6 @@ export default function RecipeImporter({ supabase, userId }) {
     loadSaved();
   };
 
-  // Catalog one-tap import: saves straight to My recipes, no preview step.
-  // (The old preview panel rendered at the top of the tab, off-screen — looked like nothing happened.)
-  const importCatalogRecipe = async (url) => {
-    if (!supabase || !userId || busy) return;
-    setBusy(true);
-    setError('');
-    try {
-      const r = await fetch('/api/import-recipe?url=' + encodeURIComponent(url));
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error || 'Import failed.');
-      const { error } = await supabase.from('saved_recipes').insert([
-        {
-          user_id: userId,
-          name: j.name,
-          source_url: j.sourceUrl,
-          servings: j.servings,
-          cooking_minutes: j.cookingMinutes,
-          image_url: j.imageUrl,
-          ingredients: j.ingredients,
-          steps: j.steps,
-        },
-      ]);
-      if (error) throw new Error('Could not save that recipe. Try again in a moment.');
-      await loadSaved();
-      setTimeout(() => {
-        myRecipesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 100);
-    } catch (e) {
-      setError(e.message || 'Import failed. Check the link and try again.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleImport = () => {
     const urls = pasteUrls.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
     if (!urls.length) return;
@@ -161,34 +131,125 @@ export default function RecipeImporter({ supabase, userId }) {
     loadSaved();
   };
 
-  const q = query.trim().toLowerCase();
-  const results = q
-    ? catalog.filter((r) => r.title.toLowerCase().includes(q)).slice(0, 50)
-    : catalog.slice(0, 24);
+  const saveManual = async () => {
+    if (!supabase || !userId || busy) return;
+    const name = manual.name.trim();
+    const ingredientLines = manual.ingredients.split('\n').map((s) => s.trim()).filter(Boolean);
+    const stepLines = manual.steps.split('\n').map((s) => s.trim()).filter(Boolean);
+    if (!name || !ingredientLines.length || !stepLines.length) {
+      setManualError('Give it a name, at least one ingredient, and at least one step.');
+      return;
+    }
+    const servings = parseInt(manual.servings, 10);
+    const minutes = parseInt(manual.minutes, 10);
+    setBusy(true);
+    setManualError('');
+    const { error } = await supabase.from('saved_recipes').insert([
+      {
+        user_id: userId,
+        name,
+        source_url: null,
+        servings: servings > 0 ? servings : null,
+        cooking_minutes: minutes > 0 ? minutes : null,
+        image_url: null,
+        ingredients: ingredientLines.map((line) => ({ quantity: '', name: line })),
+        steps: stepLines.map((line) => ({ step: line, detail: '' })),
+      },
+    ]);
+    setBusy(false);
+    if (error) {
+      setManualError('Could not save that recipe. Try again in a moment.');
+      return;
+    }
+    setManual({ name: '', servings: '', minutes: '', ingredients: '', steps: '' });
+    setShowManual(false);
+    await loadSaved();
+    scrollToMine();
+  };
+
+  const manualField = 'w-full border border-slate-300 rounded-lg px-3 py-2 text-sm';
 
   return (
     <div className="space-y-4">
-      <div className="bg-slate-900 text-white rounded-xl p-5">
-        <h2 className="font-bold text-lg">Switching from Mealime?</h2>
-        <p className="text-sm text-slate-300 mt-1">
-          Grab your favorites before Oct 21. Tap a recipe below, or paste your mealime.com recipe links —
-          one link or a whole list, one per line — and bring them all over at once.
+      <div className="bg-[#E4EBDD] border border-[#E9DFC9] rounded-xl p-5">
+        <h2 className="font-bold text-lg text-slate-800">Add a recipe</h2>
+        <p className="text-sm text-slate-600 mt-1">
+          Paste a link from any recipe site and we'll pull it in — one link, or a whole list,
+          one per line.
         </p>
         <textarea
           value={pasteUrls}
           onChange={(e) => setPasteUrls(e.target.value)}
-          placeholder={"Paste mealime.com recipe links here,\none per line"}
+          placeholder="Paste a recipe link — Allrecipes, BBC Good Food, a blog…"
           rows={3}
-          className="w-full mt-3 rounded-lg px-3 py-2 text-sm text-slate-800"
+          className="w-full mt-3 rounded-lg px-3 py-2 text-sm text-slate-800 bg-white border border-[#E9DFC9]"
         />
         <button
           onClick={handleImport}
           disabled={busy || !pasteUrls.trim()}
           className="mt-2 w-full bg-[#5F7D5E] disabled:opacity-50 text-white text-sm font-bold py-2.5 rounded-lg"
         >
-          {busy ? 'Importing…' : 'Import my recipes'}
+          {busy ? 'Importing…' : 'Import recipe'}
+        </button>
+        <button
+          onClick={() => setShowManual((v) => !v)}
+          className="mt-2 w-full text-sm font-bold text-[#3E5A3F] py-1"
+        >
+          {showManual ? 'Hide the form' : '✎ Or write your own'}
         </button>
       </div>
+
+      {showManual && (
+        <div className="bg-white rounded-xl p-5 shadow space-y-3">
+          <h3 className="font-bold">Write your own</h3>
+          <input
+            value={manual.name}
+            onChange={(e) => setManual({ ...manual, name: e.target.value })}
+            placeholder="Recipe name"
+            className={manualField}
+          />
+          <div className="flex gap-2">
+            <input
+              value={manual.servings}
+              onChange={(e) => setManual({ ...manual, servings: e.target.value })}
+              placeholder="Serves (optional)"
+              inputMode="numeric"
+              className={manualField}
+            />
+            <input
+              value={manual.minutes}
+              onChange={(e) => setManual({ ...manual, minutes: e.target.value })}
+              placeholder="Minutes (optional)"
+              inputMode="numeric"
+              className={manualField}
+            />
+          </div>
+          <textarea
+            value={manual.ingredients}
+            onChange={(e) => setManual({ ...manual, ingredients: e.target.value })}
+            placeholder={'Ingredients — one per line\n2 cups flour\n1 tsp salt'}
+            rows={6}
+            className={manualField}
+          />
+          <textarea
+            value={manual.steps}
+            onChange={(e) => setManual({ ...manual, steps: e.target.value })}
+            placeholder={'Steps — one per line\nMix everything together\nBake 30 minutes'}
+            rows={6}
+            className={manualField}
+          />
+          {manualError && (
+            <p className="bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg p-3">{manualError}</p>
+          )}
+          <button
+            onClick={saveManual}
+            disabled={busy}
+            className="w-full bg-[#5F7D5E] disabled:opacity-50 text-white text-sm font-bold py-2.5 rounded-lg"
+          >
+            {busy ? 'Saving…' : 'Save to my recipes'}
+          </button>
+        </div>
+      )}
 
       {error && (
         <p className="bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg p-3">{error}</p>
@@ -228,7 +289,7 @@ export default function RecipeImporter({ supabase, userId }) {
             <button
               onClick={savePreview}
               disabled={busy}
-              className="flex-1 bg-slate-900 disabled:opacity-50 text-white text-sm font-bold py-2.5 rounded-lg"
+              className="flex-1 bg-[#5F7D5E] disabled:opacity-50 text-white text-sm font-bold py-2.5 rounded-lg"
             >
               {busy ? 'Saving…' : 'Save to my recipes'}
             </button>
@@ -281,71 +342,34 @@ export default function RecipeImporter({ supabase, userId }) {
           </div>
           {viewing.source_url && (
             <a href={viewing.source_url} target="_blank" rel="noreferrer" className="text-xs text-slate-400 underline">
-              Original on mealime.com
+              Original recipe
             </a>
           )}
         </div>
       ) : (
-        <>
-          <div ref={myRecipesRef} className="bg-white rounded-xl p-5 shadow scroll-mt-4">
-            <h3 className="font-bold mb-1">My recipes{saved.length > 0 ? ` (${saved.length})` : ''}</h3>
-            {saved.length === 0 ? (
-              <p className="text-sm text-slate-500">
-                Nothing saved yet. Import from the Mealime catalog below, or paste your Mealime links above —
-                they'll land here.
-              </p>
-            ) : (
-              <div className="space-y-2 mt-3">
-                {saved.map((r) => (
-                  <button
-                    key={r.id}
-                    onClick={() => setViewing(r)}
-                    className="w-full text-left border border-slate-200 rounded-lg px-3 py-2.5 hover:bg-slate-50"
-                  >
-                    <p className="text-sm font-semibold text-slate-800">{r.name}</p>
-                    <p className="text-xs text-slate-400">
-                      {r.servings ? `Serves ${r.servings}` : ''}{r.cooking_minutes ? ` · ${r.cooking_minutes} min` : ''}
-                    </p>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="bg-white rounded-xl p-5 shadow">
-            <h3 className="font-bold mb-1">Mealime catalog</h3>
-            <p className="text-xs text-slate-500 mb-3">
-              {catalog.length ? `${catalog.length.toLocaleString()} public Mealime recipes. Search, tap import.` : 'Loading…'}
+        <div ref={myRecipesRef} className="bg-white rounded-xl p-5 shadow scroll-mt-4">
+          <h3 className="font-bold mb-1">My recipes{saved.length > 0 ? ` (${saved.length})` : ''}</h3>
+          {saved.length === 0 ? (
+            <p className="text-sm text-slate-500">
+              Nothing saved yet. Paste a recipe link above, or write your own — they'll land here.
             </p>
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search recipes… (try “chicken”)"
-              className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm mb-3"
-            />
-            <div className="space-y-2 max-h-[420px] overflow-y-auto">
-              {results.map((r) => (
-                <div key={r.url} className="flex items-center gap-2 border border-slate-200 rounded-lg px-3 py-2">
-                  <p className="flex-1 min-w-0 text-sm text-slate-700 truncate">{r.title}</p>
-                  {savedIds.has(r.url) ? (
-                    <span className="text-xs font-bold text-[#3E5A3F] shrink-0">✓ Saved</span>
-                  ) : (
-                    <button
-                      onClick={() => importCatalogRecipe(r.url)}
-                      disabled={busy}
-                      className="shrink-0 text-xs font-bold bg-[#5F7D5E] disabled:opacity-50 text-white px-3 py-1.5 rounded-lg"
-                    >
-                      Import
-                    </button>
-                  )}
-                </div>
+          ) : (
+            <div className="space-y-2 mt-3">
+              {saved.map((r) => (
+                <button
+                  key={r.id}
+                  onClick={() => setViewing(r)}
+                  className="w-full text-left border border-slate-200 rounded-lg px-3 py-2.5 hover:bg-slate-50"
+                >
+                  <p className="text-sm font-semibold text-slate-800">{r.name}</p>
+                  <p className="text-xs text-slate-400">
+                    {r.servings ? `Serves ${r.servings}` : ''}{r.cooking_minutes ? ` · ${r.cooking_minutes} min` : ''}
+                  </p>
+                </button>
               ))}
-              {q && results.length === 0 && (
-                <p className="text-sm text-slate-500 text-center py-4">No matches. Try a shorter word.</p>
-              )}
             </div>
-          </div>
-        </>
+          )}
+        </div>
       )}
     </div>
   );

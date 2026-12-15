@@ -3648,7 +3648,7 @@ Requirements:
           </div>
         )}
 
-        {/* TAB: RECIPES (Mealime import + recipe box) */}
+        {/* TAB: RECIPES (recipe box: import by link or write your own) */}
         {activeTab === 'recipes' && (
           <RecipeImporter supabase={supabase} userId={session?.user?.id} />
         )}
