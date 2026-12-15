@@ -256,7 +256,7 @@ export default function App() {
   const [krogerStore, setKrogerStore] = useState(null); // {locationId, name, address}
   const [krogerTokens, setKrogerTokens] = useState(null); // {access, refresh, expiresAt} (mirror of localStorage)
   const [krogerStatus, setKrogerStatus] = useState('idle'); // idle | sending | done | error
-  const [krogerResult, setKrogerResult] = useState(null); // {added: [names], missing: [names], error}
+  const [krogerResult, setKrogerResult] = useState(null); // {added: [{name, price, available}], missing: [names], error}
   const [krogerZip, setKrogerZip] = useState('');
   const [krogerStores, setKrogerStores] = useState(null); // picker results
   const [krogerStoreLoading, setKrogerStoreLoading] = useState(false);
@@ -1719,15 +1719,23 @@ Each item MUST follow this JSON schema:
     const n = itemKeyName(item);
     return pkgPrices[n] || pkgPrices[n + 's'] || pkgPrices[n.replace(/s$/, '')] || null;
   };
-  // Trip total for a merged list: full-package prices of the to-buy items only.
-  // Null until package prices have loaded, so callers fall back to the
+  // Trip estimate for a merged list: full-package prices of the to-buy items
+  // only, with coverage counts so items the AI failed to price are never
+  // silently $0 — the UI says "N of M items" instead. Null until package
+  // prices have loaded (or none priced), so callers fall back to the
   // per-portion meal-cost estimate. Shared by the modal header and footer so
   // the two numbers always agree.
-  const tripTotalOf = (list) => {
+  const tripEstimateOf = (list) => {
     if (!list || pkgStatus !== 'done') return null;
-    return list
-      .filter((i) => !isOwned(i) && !isAssumed(i))
-      .reduce((s, i) => s + (pkgFor(i) ? pkgFor(i).price : 0), 0);
+    const toBuy = list.filter((i) => !isOwned(i) && !isAssumed(i));
+    let total = 0;
+    let priced = 0;
+    toBuy.forEach((i) => {
+      const p = pkgFor(i);
+      if (p) { total += p.price; priced += 1; }
+    });
+    if (!priced) return null;
+    return { total, priced, count: toBuy.length };
   };
   const fetchPkgPrices = async (list) => {
     const sig = planSig();
@@ -1973,7 +1981,15 @@ Each item MUST follow this JSON schema:
           const data = await krogerCall({ action: 'search', query: q, locationId: store.locationId, accessToken: access });
           if (data.product && data.product.upc) {
             toAdd.push({ upc: data.product.upc, quantity: 1 });
-            added.push(data.product.description || item.display);
+            // Real Kroger price (promo when present) + pickup availability,
+            // so the result can show the true cart total. Nulls when the
+            // search response doesn't carry them.
+            const eff = data.product.promoPrice ?? data.product.price;
+            added.push({
+              name: data.product.description || item.display,
+              price: typeof eff === 'number' ? eff : null,
+              available: typeof data.product.available === 'boolean' ? data.product.available : null,
+            });
           } else missing.push(item.display);
         } catch (e) {
           if (isKrogerExpired(e)) throw e;
@@ -3499,7 +3515,7 @@ Requirements:
                 <h3 className="font-bold text-base text-slate-800">🛒 Shopping List · {shoppingRange}</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {days} days · {generatedMeals.length} meals · Meal cost est. ${calculateTotalCost().toFixed(2)}
-                  {(() => { const t = tripTotalOf(shoppingList); return t != null ? ` · This trip: ~$${t.toFixed(2)}` : null; })()}
+                  {(() => { const e = tripEstimateOf(shoppingList); return e ? ` · This trip: ~$${e.total.toFixed(2)}${e.priced < e.count ? ` (${e.priced} of ${e.count} items priced)` : ''}` : null; })()}
                 </p>
               </div>
               <button
@@ -3538,7 +3554,7 @@ Requirements:
                   toBuy.forEach((item) => {
                     (byAisle[item.aisle || 'Other'] = byAisle[item.aisle || 'Other'] || []).push(item);
                   });
-                  const tripTotal = tripTotalOf(toBuy);
+                  const tripEstimate = tripEstimateOf(toBuy);
                   return (
                     <React.Fragment>
                       <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">
@@ -3580,10 +3596,12 @@ Requirements:
                 {pkgStatus === 'loading' && (
                   <p className="text-xs text-slate-400 pt-1">Estimating this trip's package prices…</p>
                 )}
-                {tripTotal != null && (
+                {tripEstimate && (
                   <p className="text-xs font-bold text-slate-600 pt-1">
-                    🧾 This trip: ~${tripTotal.toFixed(2)}{' '}
-                    <span className="font-normal text-slate-400">(package-price estimates)</span>
+                    🧾 This trip: ~${tripEstimate.total.toFixed(2)}{' '}
+                    <span className="font-normal text-slate-400">
+                      (package-price estimates{tripEstimate.priced < tripEstimate.count ? ` for ${tripEstimate.priced} of ${tripEstimate.count} items` : ''})
+                    </span>
                   </p>
                 )}
                     </React.Fragment>
@@ -3656,8 +3674,40 @@ Requirements:
                             <p className="font-bold text-[#5F7D5E]">
                               Added {krogerResult.added.length} item{krogerResult.added.length === 1 ? '' : 's'} to your Kroger cart.
                             </p>
-                            {krogerResult.added.map((n, i) => (
-                              <p key={i} className="text-slate-600">✓ {n}</p>
+                            {(() => {
+                              const priced = krogerResult.added.filter((a) => a.price != null);
+                              const unavailable = krogerResult.added.filter((a) => a.available === false);
+                              const total = priced.reduce((s, a) => s + a.price, 0);
+                              return (
+                                <React.Fragment>
+                                  {priced.length > 0 && (
+                                    <p className="font-bold text-slate-700">
+                                      Kroger total: ${total.toFixed(2)}
+                                      {priced.length < krogerResult.added.length && (
+                                        <span className="font-normal text-slate-400">
+                                          {' '}(prices for {priced.length} of {krogerResult.added.length} items)
+                                        </span>
+                                      )}
+                                    </p>
+                                  )}
+                                  {unavailable.length > 0 && (
+                                    <p className="text-amber-700 font-semibold">
+                                      {unavailable.length} item{unavailable.length === 1 ? '' : 's'} not available for pickup at this store — Kroger will ask you to replace or remove {unavailable.length === 1 ? 'it' : 'them'}.
+                                    </p>
+                                  )}
+                                </React.Fragment>
+                              );
+                            })()}
+                            {krogerResult.added.map((a, i) => (
+                              <p key={i} className="text-slate-600">
+                                ✓ {a.name}
+                                {a.price != null && (
+                                  <span className="text-slate-400"> · ${a.price.toFixed(2)}</span>
+                                )}
+                                {a.available === false && (
+                                  <span className="ml-1 bg-amber-100 text-amber-700 rounded px-1 text-[10px] font-bold">not for pickup</span>
+                                )}
+                              </p>
                             ))}
                             {krogerResult.missing.length > 0 && (
                               <React.Fragment>
