@@ -255,8 +255,9 @@ export default function App() {
   const dropKroger = (k) => { try { localStorage.removeItem(krogerKey(k)); } catch (e) {} };
   const [krogerStore, setKrogerStore] = useState(null); // {locationId, name, address}
   const [krogerTokens, setKrogerTokens] = useState(null); // {access, refresh, expiresAt} (mirror of localStorage)
-  const [krogerStatus, setKrogerStatus] = useState('idle'); // idle | sending | done | error
-  const [krogerResult, setKrogerResult] = useState(null); // {added: [{name, price, available}], missing: [names], error}
+  const [krogerStatus, setKrogerStatus] = useState('idle'); // idle | checking | preview | sending | done | error
+  const [krogerPreview, setKrogerPreview] = useState(null); // {rows, missing} price-checked, not yet added to cart
+  const [krogerResult, setKrogerResult] = useState(null); // {rows, missing, error} after confirm, or error only
   const [krogerZip, setKrogerZip] = useState('');
   const [krogerStores, setKrogerStores] = useState(null); // picker results
   const [krogerStoreLoading, setKrogerStoreLoading] = useState(false);
@@ -309,14 +310,14 @@ export default function App() {
     if (err) {
       clean();
       dropKroger('pending');
-      setKrogerResult({ added: [], missing: [], error: 'Kroger sign-in was cancelled or failed. Try again.' });
+      setKrogerResult({ rows: [], missing: [], error: 'Kroger sign-in was cancelled or failed. Try again.' });
       return;
     }
     const savedState = readKroger('state');
     if (!savedState || params.get('state') !== savedState) {
       clean();
       dropKroger('pending');
-      setKrogerResult({ added: [], missing: [], error: 'Kroger sign-in check failed. Try again.' });
+      setKrogerResult({ rows: [], missing: [], error: 'Kroger sign-in check failed. Try again.' });
       return;
     }
     dropKroger('state');
@@ -331,7 +332,7 @@ export default function App() {
         dropKroger('pending');
         // The modal may not be open, so say it plainly as well as recording it.
         alert('Kroger sign-in failed. Please try again.');
-        setKrogerResult({ added: [], missing: [], error: 'Kroger sign-in failed. Try again.' });
+        setKrogerResult({ rows: [], missing: [], error: 'Kroger sign-in failed. Try again.' });
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1854,12 +1855,14 @@ Each item MUST follow this JSON schema:
     }
   };
 
-  // ---- Kroger cart export (2026-10-25) ----
+  // ---- Kroger cart export (2026-10-25; two-phase price check 2026-12-15) ----
   // Flow: Send button -> (store picker if needed) -> (OAuth if needed) ->
-  // search each buy-list item at the saved store, best match wins -> one bulk
-  // cart add. Kroger has no checkout endpoint: the shopper finishes in Kroger's
-  // app. Quantities are v1-dumb (1 unit per matched item); the shopper adjusts
-  // quantities in Kroger. The browser never touches api.kroger.com directly and
+  // price-check every buy-list item at the saved store -> preview with real
+  // Kroger prices and ONE total -> shopper confirms -> one bulk cart add.
+  // Nothing reaches the cart before the preview: bad matches, duplicates,
+  // by-weight pricing, and out-of-stock items are all visible (and
+  // removable) first. Kroger has no checkout endpoint: the shopper finishes
+  // in Kroger's app. The browser never touches api.kroger.com directly and
   // never sees the client secret — everything goes through the kroger-proxy
   // edge function, which also holds the shopper's tokens only in transit.
   const krogerRedirectUri = () => `${window.location.origin}/`;
@@ -1927,7 +1930,7 @@ Each item MUST follow this JSON schema:
   const findKrogerStores = async () => {
     const zip = (krogerZip || '').trim();
     if (!/^\d{5}$/.test(zip)) {
-      setKrogerResult({ added: [], missing: [], error: 'Enter a 5-digit ZIP code first.' });
+      setKrogerResult({ rows: [], missing: [], error: 'Enter a 5-digit ZIP code first.' });
       return;
     }
     setKrogerStoreLoading(true);
@@ -1936,9 +1939,9 @@ Each item MUST follow this JSON schema:
       const data = await krogerCall({ action: 'locations', zip });
       const stores = Array.isArray(data.stores) ? data.stores : [];
       setKrogerStores(stores);
-      if (!stores.length) setKrogerResult({ added: [], missing: [], error: 'No Kroger stores found near that ZIP.' });
+      if (!stores.length) setKrogerResult({ rows: [], missing: [], error: 'No Kroger stores found near that ZIP.' });
     } catch (e) {
-      setKrogerResult({ added: [], missing: [], error: 'Could not look up stores. Check the ZIP and try again.' });
+      setKrogerResult({ rows: [], missing: [], error: 'Could not look up stores. Check the ZIP and try again.' });
     } finally { setKrogerStoreLoading(false); }
   };
   const pickKrogerStore = (store) => {
@@ -1952,11 +1955,108 @@ Each item MUST follow this JSON schema:
       sendToKroger();
     }
   };
+  // Preview row helpers. A row is one matched Kroger product; duplicate
+  // list items matching the same UPC merge into one row with qty > 1.
+  // Flagged rows (out of stock / not for pickup) are shown but never
+  // added and never counted — Kroger's own cart total excludes them too.
+  const krogerRowFlag = (r) => (r.stockLevel === 'TEMPORARILY_OUT_OF_STOCK'
+    ? 'out of stock'
+    : r.available === false ? 'not for pickup' : null);
+  // Line total counted toward the headline total, or null when the row
+  // can't be honestly priced into it (removed, flagged, no price, or
+  // by-weight without an average pack weight). By-weight price is per
+  // pound; with averageWeightPerUnit the pack price is an estimate.
+  const krogerRowLineTotal = (r) => {
+    if (r.removed || krogerRowFlag(r) || r.price == null) return null;
+    if (r.soldBy === 'WEIGHT') return r.avgWeight ? r.price * r.avgWeight * r.qty : null;
+    return r.price * r.qty;
+  };
+  const krogerTotals = (rows) => {
+    const addRows = rows.filter((r) => !r.removed && !krogerRowFlag(r));
+    let total = 0;
+    let byWeight = 0; // added items priced per lb, excluded from total
+    let unpriced = 0; // added items Kroger sent no price for
+    let estimated = false; // total includes an average-weight estimate
+    for (const r of addRows) {
+      const lt = krogerRowLineTotal(r);
+      if (lt != null) {
+        total += lt;
+        if (r.soldBy === 'WEIGHT') estimated = true;
+      } else if (r.soldBy === 'WEIGHT' && r.price != null) byWeight += r.qty;
+      else unpriced += r.qty;
+    }
+    return {
+      addRows,
+      addCount: addRows.reduce((s, r) => s + r.qty, 0),
+      total,
+      totalLabel: `${estimated ? '≈$' : '$'}${total.toFixed(2)}`,
+      byWeight,
+      unpriced,
+    };
+  };
+  const krogerRowPriceText = (r) => {
+    if (r.price == null) return krogerRowFlag(r) ? '' : 'price unavailable — not in total';
+    const lt = krogerRowLineTotal(r);
+    if (r.soldBy === 'WEIGHT') {
+      if (!r.avgWeight) return `$${r.price.toFixed(2)}/lb · by weight${krogerRowFlag(r) ? '' : ' — not in total'}`;
+      const each = `≈$${(r.price * r.avgWeight).toFixed(2)} each ($${r.price.toFixed(2)}/lb)`;
+      return r.qty > 1 && lt != null ? `${each} ×${r.qty} · ≈$${lt.toFixed(2)}` : each;
+    }
+    return r.qty > 1 && lt != null
+      ? `$${r.price.toFixed(2)} ×${r.qty} · $${lt.toFixed(2)}`
+      : `$${r.price.toFixed(2)}`;
+  };
+  // One preview/result row: original list item(s) -> matched product.
+  // In preview each row can be removed before anything is sent; in the
+  // result, added rows get a checkmark and flagged rows say not added.
+  const renderKrogerRow = (r, done) => {
+    const flag = krogerRowFlag(r);
+    const muted = r.removed || flag;
+    const priceText = krogerRowPriceText(r);
+    return (
+      <div key={r.upc} className="flex items-start gap-2">
+        <p className={`flex-1 min-w-0 ${muted ? 'text-slate-400' : 'text-slate-600'} ${r.removed ? 'line-through' : ''}`}>
+          {done && !flag && !r.removed ? '✓ ' : ''}
+          {r.items.join(' + ')} → {r.name}
+          {r.qty > 1 && <span className="font-bold"> ×{r.qty}</span>}
+          {priceText && <span className="text-slate-400"> · {priceText}</span>}
+          {flag && (
+            <span className="ml-1 bg-amber-100 text-amber-700 rounded px-1 text-[10px] font-bold">
+              {flag} — {done ? 'not added' : "won't add"}
+            </span>
+          )}
+          {r.removed && <span className="ml-1 text-[10px] font-bold">removed</span>}
+        </p>
+        {!done && !r.removed && (
+          <button
+            onClick={() => removeKrogerRow(r.upc)}
+            aria-label={`Remove ${r.name}`}
+            className="text-slate-400 hover:text-red-600 font-bold px-1"
+          >
+            ×
+          </button>
+        )}
+      </div>
+    );
+  };
+  const removeKrogerRow = (upc) => {
+    setKrogerPreview((prev) => (prev
+      ? { ...prev, rows: prev.rows.map((r) => (r.upc === upc ? { ...r, removed: true } : r)) }
+      : prev));
+  };
+  const cancelKrogerPreview = () => {
+    setKrogerPreview(null);
+    setKrogerStatus('idle');
+  };
+  // Phase 1: price-check. Searches every buy-list item at the saved store
+  // (small parallel batches) and builds the preview. Nothing is added to
+  // the cart here. Whole phase runs under one auth wrapper: searches are
+  // read-only, so refresh-and-retry on an expired token is always safe.
   const sendToKroger = async () => {
     if (!krogerConfigured || !shoppingList) return;
     const toBuy = shoppingList.filter((i) => !isOwned(i) && !isAssumed(i));
     if (!toBuy.length) {
-      setKrogerResult({ added: [], missing: [], error: 'Nothing to send — everything is already owned or assumed on hand.' });
+      setKrogerResult({ rows: [], missing: [], error: 'Nothing to send — everything is already owned or assumed on hand.' });
       return;
     }
     if (!readKroger('tokens')) { connectKroger(true); return; }
@@ -1966,53 +2066,102 @@ Each item MUST follow this JSON schema:
       setKrogerShowPicker(true);
       return;
     }
-    setKrogerStatus('sending');
+    setKrogerStatus('checking');
     setKrogerResult(null);
-    // Whole send runs under one auth wrapper: if any call hits an expired
-    // token, it refreshes and retries the whole send once. A 401 from the add
-    // itself means Kroger rejected it, so nothing was added — retry is safe.
-    const runSend = async (access) => {
-      const added = [];
-      const missing = [];
-      const toAdd = [];
-      for (const item of toBuy) {
-        const q = itemKeyName(item);
-        try {
-          const data = await krogerCall({ action: 'search', query: q, locationId: store.locationId, accessToken: access });
-          if (data.product && data.product.upc) {
-            toAdd.push({ upc: data.product.upc, quantity: 1 });
-            // Real Kroger price (promo when present) + pickup availability,
-            // so the result can show the true cart total. Nulls when the
-            // search response doesn't carry them.
-            const eff = data.product.promoPrice ?? data.product.price;
-            added.push({
-              name: data.product.description || item.display,
-              price: typeof eff === 'number' ? eff : null,
-              available: typeof data.product.available === 'boolean' ? data.product.available : null,
-            });
-          } else missing.push(item.display);
-        } catch (e) {
-          if (isKrogerExpired(e)) throw e;
-          missing.push(item.display);
+    setKrogerPreview(null);
+    const runCheck = async (access) => {
+      const found = new Array(toBuy.length).fill(null);
+      for (let i = 0; i < toBuy.length; i += 6) {
+        const batch = toBuy.slice(i, i + 6);
+        // eslint-disable-next-line no-await-in-loop
+        await Promise.all(batch.map(async (item, j) => {
+          try {
+            const data = await krogerCall({ action: 'search', query: itemKeyName(item), locationId: store.locationId, accessToken: access });
+            if (data.product && data.product.upc) found[i + j] = { item, product: data.product };
+          } catch (e) {
+            if (isKrogerExpired(e)) throw e;
+            // Any other per-item failure leaves it not found, not fatal.
+          }
+        }));
+      }
+      const missing = toBuy.filter((_, i) => !found[i]).map((i) => i.display);
+      // Merge duplicate UPCs into one row with quantity, first-seen order.
+      const rows = [];
+      const byUpc = new Map();
+      for (const f of found) {
+        if (!f) continue;
+        const p = f.product;
+        const existing = byUpc.get(p.upc);
+        if (existing) {
+          existing.qty += 1;
+          existing.items.push(f.item.display);
+          continue;
         }
+        // Real Kroger price (promo when present). For by-weight items
+        // this is the per-pound price; soldBy/avgWeight say so. Nulls
+        // when the search response doesn't carry them.
+        const eff = p.promoPrice ?? p.price;
+        const row = {
+          upc: p.upc,
+          name: p.description || f.item.display,
+          items: [f.item.display],
+          qty: 1,
+          price: typeof eff === 'number' ? eff : null,
+          soldBy: typeof p.soldBy === 'string' ? p.soldBy : null,
+          avgWeight: typeof p.averageWeightPerUnit === 'number' ? p.averageWeightPerUnit : null,
+          available: typeof p.available === 'boolean' ? p.available : null,
+          stockLevel: typeof p.stockLevel === 'string' ? p.stockLevel : null,
+          removed: false,
+        };
+        byUpc.set(p.upc, row);
+        rows.push(row);
       }
-      if (toAdd.length) {
-        await krogerCall({ action: 'add', items: toAdd, accessToken: access });
-      }
-      return { added, missing };
+      return { rows, missing };
     };
     try {
-      const res = await krogerWithAuth(runSend);
+      const res = await krogerWithAuth(runCheck);
       if (res === null) {
         setKrogerStatus('error');
-        setKrogerResult({ added: [], missing: [], error: 'Your Kroger connection expired. Tap "Send to Kroger cart" again to reconnect.' });
+        setKrogerResult({ rows: [], missing: [], error: 'Your Kroger connection expired. Tap "Send to Kroger cart" again to reconnect.' });
         return;
       }
-      setKrogerStatus('done');
-      setKrogerResult({ added: res.added, missing: res.missing, error: null });
+      setKrogerPreview(res);
+      setKrogerStatus('preview');
     } catch (e) {
       setKrogerStatus('error');
-      setKrogerResult({ added: [], missing: [], error: 'Could not send to Kroger. Check your connection and try again.' });
+      setKrogerResult({ rows: [], missing: [], error: 'Could not check Kroger prices. Check your connection and try again.' });
+    }
+  };
+  // Phase 2: confirm. Bulk-adds exactly the preview's addable rows with
+  // merged quantities. A 401 from the add means Kroger rejected it, so
+  // nothing was added — the auth wrapper's refresh-and-retry is safe.
+  // On failure the preview stays up so the shopper can retry or cancel.
+  const confirmKrogerSend = async () => {
+    if (!krogerPreview || krogerStatus === 'sending') return;
+    const { addRows } = krogerTotals(krogerPreview.rows);
+    if (!addRows.length) return;
+    setKrogerStatus('sending');
+    setKrogerResult(null);
+    try {
+      const res = await krogerWithAuth(async (access) => {
+        await krogerCall({
+          action: 'add',
+          items: addRows.map((r) => ({ upc: r.upc, quantity: r.qty })),
+          accessToken: access,
+        });
+        return true;
+      });
+      if (res === null) {
+        setKrogerStatus('preview');
+        setKrogerResult({ rows: [], missing: [], error: 'Your Kroger connection expired. Tap "Send to Kroger cart" again to reconnect.' });
+        return;
+      }
+      setKrogerResult({ rows: krogerPreview.rows, missing: krogerPreview.missing, error: null });
+      setKrogerPreview(null);
+      setKrogerStatus('done');
+    } catch (e) {
+      setKrogerStatus('preview');
+      setKrogerResult({ rows: [], missing: [], error: 'Could not add to your Kroger cart. Check your connection and try again.' });
     }
   };
 
@@ -3617,14 +3766,16 @@ Requirements:
                   <div className="space-y-2 pt-2 border-t border-slate-100">
                     <button
                       onClick={sendToKroger}
-                      disabled={krogerStatus === 'sending'}
+                      disabled={krogerStatus === 'checking' || krogerStatus === 'sending'}
                       className="w-full bg-[#5F7D5E] text-white py-2.5 rounded-lg text-xs font-bold shadow hover:bg-[#3E5A3F] disabled:opacity-60"
                     >
-                      {krogerStatus === 'sending'
-                        ? 'Sending to Kroger…'
-                        : krogerTokens
-                          ? '🛒 Send to Kroger cart'
-                          : '🛒 Connect Kroger + send cart'}
+                      {krogerStatus === 'checking'
+                        ? 'Checking Kroger prices…'
+                        : krogerStatus === 'sending'
+                          ? 'Adding to Kroger cart…'
+                          : krogerTokens
+                            ? '🛒 Send to Kroger cart'
+                            : '🛒 Connect Kroger + send cart'}
                     </button>
                     {krogerStore && !krogerShowPicker && (
                       <p className="text-[11px] text-slate-400">
@@ -3664,64 +3815,93 @@ Requirements:
                         ))}
                       </div>
                     )}
-                    {krogerResult && (
-                      <div className="text-xs space-y-1 border rounded-lg p-2 bg-slate-50">
-                        {krogerResult.error && (
-                          <p className="text-red-600 font-semibold">{krogerResult.error}</p>
-                        )}
-                        {!krogerResult.error && (
-                          <React.Fragment>
-                            <p className="font-bold text-[#5F7D5E]">
-                              Added {krogerResult.added.length} item{krogerResult.added.length === 1 ? '' : 's'} to your Kroger cart.
-                            </p>
-                            {(() => {
-                              const priced = krogerResult.added.filter((a) => a.price != null);
-                              const unavailable = krogerResult.added.filter((a) => a.available === false);
-                              const total = priced.reduce((s, a) => s + a.price, 0);
-                              return (
-                                <React.Fragment>
-                                  {priced.length > 0 && (
-                                    <p className="font-bold text-slate-700">
-                                      Kroger total: ${total.toFixed(2)}
-                                      {priced.length < krogerResult.added.length && (
-                                        <span className="font-normal text-slate-400">
-                                          {' '}(prices for {priced.length} of {krogerResult.added.length} items)
-                                        </span>
-                                      )}
-                                    </p>
-                                  )}
-                                  {unavailable.length > 0 && (
-                                    <p className="text-amber-700 font-semibold">
-                                      {unavailable.length} item{unavailable.length === 1 ? '' : 's'} not available for pickup at this store — Kroger will ask you to replace or remove {unavailable.length === 1 ? 'it' : 'them'}.
-                                    </p>
-                                  )}
-                                </React.Fragment>
-                              );
-                            })()}
-                            {krogerResult.added.map((a, i) => (
-                              <p key={i} className="text-slate-600">
-                                ✓ {a.name}
-                                {a.price != null && (
-                                  <span className="text-slate-400"> · ${a.price.toFixed(2)}</span>
-                                )}
-                                {a.available === false && (
-                                  <span className="ml-1 bg-amber-100 text-amber-700 rounded px-1 text-[10px] font-bold">not for pickup</span>
-                                )}
-                              </p>
-                            ))}
-                            {krogerResult.missing.length > 0 && (
-                              <React.Fragment>
-                                <p className="font-bold text-slate-500 pt-1">Couldn't find at this store:</p>
-                                {krogerResult.missing.map((n, i) => (
-                                  <p key={i} className="text-slate-500">· {n}</p>
-                                ))}
-                              </React.Fragment>
-                            )}
-                            <p className="text-slate-400 pt-1">Checkout happens in the Kroger app — we can't check out for you.</p>
-                          </React.Fragment>
-                        )}
+                    {krogerResult && krogerResult.error && (
+                      <div className="text-xs border rounded-lg p-2 bg-slate-50">
+                        <p className="text-red-600 font-semibold">{krogerResult.error}</p>
                       </div>
                     )}
+                    {krogerPreview && (krogerStatus === 'preview' || krogerStatus === 'sending') && (() => {
+                      const t = krogerTotals(krogerPreview.rows);
+                      const flagged = krogerPreview.rows.filter((r) => !r.removed && krogerRowFlag(r));
+                      return (
+                        <div className="text-xs space-y-1 border rounded-lg p-2 bg-slate-50">
+                          <p className="font-bold text-[#5F7D5E]">
+                            Check before sending — nothing is in your cart yet.
+                          </p>
+                          <p className="font-bold text-slate-700">
+                            Kroger total: {t.totalLabel}
+                            {(t.byWeight > 0 || t.unpriced > 0) && (
+                              <span className="font-normal text-slate-400">
+                                {' '}(plus {t.byWeight + t.unpriced} item{t.byWeight + t.unpriced === 1 ? '' : 's'} not in total)
+                              </span>
+                            )}
+                          </p>
+                          {t.byWeight > 0 && (
+                            <p className="text-slate-500">
+                              {t.byWeight} by-weight item{t.byWeight === 1 ? '' : 's'} priced per lb below — Kroger weighs {t.byWeight === 1 ? 'it' : 'them'} at pickup.
+                            </p>
+                          )}
+                          {flagged.length > 0 && (
+                            <p className="text-amber-700 font-semibold">
+                              {flagged.length} item{flagged.length === 1 ? '' : 's'} can't be fulfilled for pickup at this store — {flagged.length === 1 ? 'it' : 'they'} won't be added.
+                            </p>
+                          )}
+                          {krogerPreview.rows.map((r) => renderKrogerRow(r, false))}
+                          {krogerPreview.missing.length > 0 && (
+                            <React.Fragment>
+                              <p className="font-bold text-slate-500 pt-1">Couldn't find at this store:</p>
+                              {krogerPreview.missing.map((n, i) => (
+                                <p key={i} className="text-slate-500">· {n}</p>
+                              ))}
+                            </React.Fragment>
+                          )}
+                          <button
+                            onClick={confirmKrogerSend}
+                            disabled={t.addCount === 0 || krogerStatus === 'sending'}
+                            className="w-full bg-[#5F7D5E] text-white py-2.5 rounded-lg text-xs font-bold shadow hover:bg-[#3E5A3F] disabled:opacity-60"
+                          >
+                            {krogerStatus === 'sending'
+                              ? 'Adding to Kroger cart…'
+                              : `Add ${t.addCount} item${t.addCount === 1 ? '' : 's'} to Kroger cart — ${t.totalLabel}`}
+                          </button>
+                          <button
+                            onClick={cancelKrogerPreview}
+                            disabled={krogerStatus === 'sending'}
+                            className="w-full text-slate-500 py-1 text-xs font-bold disabled:opacity-60"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      );
+                    })()}
+                    {krogerResult && !krogerResult.error && krogerStatus === 'done' && (() => {
+                      const t = krogerTotals(krogerResult.rows);
+                      return (
+                        <div className="text-xs space-y-1 border rounded-lg p-2 bg-slate-50">
+                          <p className="font-bold text-[#5F7D5E]">
+                            Added {t.addCount} item{t.addCount === 1 ? '' : 's'} to your Kroger cart.
+                          </p>
+                          <p className="font-bold text-slate-700">
+                            Kroger total: {t.totalLabel}
+                            {(t.byWeight > 0 || t.unpriced > 0) && (
+                              <span className="font-normal text-slate-400">
+                                {' '}(plus {t.byWeight + t.unpriced} item{t.byWeight + t.unpriced === 1 ? '' : 's'} not in total)
+                              </span>
+                            )}
+                          </p>
+                          {krogerResult.rows.filter((r) => !r.removed).map((r) => renderKrogerRow(r, true))}
+                          {krogerResult.missing.length > 0 && (
+                            <React.Fragment>
+                              <p className="font-bold text-slate-500 pt-1">Couldn't find at this store:</p>
+                              {krogerResult.missing.map((n, i) => (
+                                <p key={i} className="text-slate-500">· {n}</p>
+                              ))}
+                            </React.Fragment>
+                          )}
+                          <p className="text-slate-400 pt-1">Checkout happens in the Kroger app — we can't check out for you.</p>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
